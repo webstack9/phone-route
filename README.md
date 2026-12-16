@@ -64,7 +64,7 @@ than Wi-Fi, and phone-route doesn't change that.
 - Linux with NetworkManager, systemd (cgroup v2), nftables and `iproute2`
 - A wired connection **and** a Wi-Fi card
 - Python 3 with GObject, cairo and GTK 3.
-  On Debian, Ubuntu and Pop!_OS: `sudo apt install python3-gi python3-cairo gir1.2-gtk-3.0 libnotify-bin`
+  On Debian, Ubuntu and Pop!_OS: `sudo apt install python3-gi python3-cairo gir1.2-gtk-3.0`
 - A panel with StatusNotifierItem tray support: COSMIC, KDE Plasma, XFCE, or GNOME with
   the AppIndicator extension.
 

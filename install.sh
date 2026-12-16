@@ -10,7 +10,7 @@ bin=$HOME/.local/bin
 units=$cfg/systemd/user
 conf=$cfg/phone-route/config
 
-for t in nmcli ip curl python3 systemctl notify-send; do
+for t in nmcli ip curl python3 systemctl; do
   command -v "$t" >/dev/null || { echo "Missing: $t"; exit 1; }
 done
 python3 -c 'import cairo, gi; gi.require_version("Gio", "2.0"); gi.require_version("Gtk", "3.0")' 2>/dev/null || {

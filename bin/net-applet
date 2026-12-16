@@ -77,7 +77,15 @@ def read(path, default=""):
 
 
 def notify(text):
-    subprocess.Popen(["notify-send", "-a", "Network", "-i", "network-wired-symbolic", "Network", text])
+    """Desktop notification straight over D-Bus (no notify-send needed)."""
+    try:
+        BUS.call("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                 "org.freedesktop.Notifications", "Notify",
+                 GLib.Variant("(susssasa{sv}i)", ("Network", 0, "network-wired-symbolic", "Network",
+                                                  text, [], {}, 6000)),
+                 None, Gio.DBusCallFlags.NONE, -1, None, None)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
