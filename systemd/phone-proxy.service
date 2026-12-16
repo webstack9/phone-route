@@ -1,0 +1,10 @@
+[Unit]
+Description=Local proxy that sends chosen apps out through the Wi-Fi (phone hotspot)
+
+[Service]
+ExecStart=%h/.local/bin/phone-proxy
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

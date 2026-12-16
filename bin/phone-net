@@ -1,0 +1,79 @@
+#!/bin/sh
+# Use the phone hotspot for chosen apps only, while the rest of the computer keeps
+# using the cable. The cable stays the main route (NetworkManager gives wired a lower
+# metric than Wi-Fi), so switching the Wi-Fi never cuts anything that is running.
+#   phone-net on            join the phone hotspot on Wi-Fi and (re)start the proxy
+#   phone-net off           leave the hotspot (back to HOME_WIFI, or Wi-Fi off)
+#   phone-net status        which Wi-Fi, is the proxy running, which way is the main route
+#   phone-net chrome [url]  open a separate Chrome window that goes through the Wi-Fi
+#   phone-net run CMD...    run a command through the Wi-Fi (curl, wget, git, pip, npm, yt-dlp...)
+#   phone-net get URL       download a file into ~/Downloads through the Wi-Fi
+#   phone-net speed         compare download speed: cable vs Wi-Fi
+# Settings: ~/.config/phone-route/config (see config.example)
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/phone-route/config"
+[ -f "$CONF" ] && . "$CONF"
+PHONE=${PHONE_WIFI:-}
+HOME_WIFI=${HOME_WIFI:-}
+PROXY=127.0.0.1:${PROXY_PORT:-1080}
+CHROME=${CHROME:-$(command -v google-chrome || command -v chromium || command -v chromium-browser)}
+
+wifi_dev() { nmcli -t -f DEVICE,TYPE dev | sed -n 's/:wifi$//p' | head -1; }
+wifi_now() { nmcli -t -f DEVICE,CONNECTION dev | sed -n "s/^$(wifi_dev)://p"; }
+main_route() { ip route show default | head -1 | sed -n 's/.* dev \([^ ]*\).*/\1/p'; }
+need_phone() { [ -n "$PHONE" ] || { echo "Set PHONE_WIFI in $CONF first."; exit 1; }; }
+
+check() {
+  [ -n "$PHONE" ] && [ "$(wifi_now)" != "$PHONE" ] && echo "Note: Wi-Fi is on '$(wifi_now)', not $PHONE. Run: phone-net on"
+  systemctl --user is-active -q phone-proxy || systemctl --user start phone-proxy
+}
+
+case "$1" in
+  on)
+    need_phone
+    if [ "$(wifi_now)" != "$PHONE" ]; then
+      nmcli -w 30 con up "$PHONE" >/dev/null || { echo "Could not join $PHONE. Is the hotspot on?"; exit 1; }
+    fi
+    systemctl --user restart phone-proxy   # forget connections made over the old Wi-Fi
+    "$0" status
+    ;;
+  off)
+    need_phone
+    # The proxy stays on: it then simply uses whatever the Wi-Fi is connected to.
+    if [ "$(wifi_now)" = "$PHONE" ]; then
+      if [ -n "$HOME_WIFI" ]; then nmcli -w 30 con up "$HOME_WIFI" >/dev/null
+      else nmcli dev disconnect "$(wifi_dev)" >/dev/null; fi
+    fi
+    "$0" status
+    ;;
+  status)
+    echo "Wi-Fi:      $(wifi_now)"
+    echo "Proxy:      $(systemctl --user is-active phone-proxy)  ($PROXY -> $(wifi_dev))"
+    echo "Main route: $(main_route)  (everything else)"
+    ;;
+  chrome)
+    check; shift
+    [ -n "$CHROME" ] || { echo "Chrome/Chromium not found (set CHROME in $CONF)."; exit 1; }
+    # Its own profile, so it opens as a new browser even when your normal one is open.
+    exec "$CHROME" --user-data-dir="$HOME/.config/chrome-phone" \
+      --proxy-server="socks5://$PROXY" --class=chrome-phone "$@" >/dev/null 2>&1 &
+    ;;
+  run)
+    check; shift
+    export ALL_PROXY="socks5h://$PROXY" all_proxy="socks5h://$PROXY" \
+      HTTP_PROXY="http://$PROXY" HTTPS_PROXY="http://$PROXY" \
+      http_proxy="http://$PROXY" https_proxy="http://$PROXY" NO_PROXY=localhost,127.0.0.1
+    exec "$@"
+    ;;
+  get)
+    check; shift
+    cd "$HOME/Downloads" && exec curl -L --proxy "socks5h://$PROXY" -O --remote-header-name "$@"
+    ;;
+  speed)
+    check
+    u=https://speed.cloudflare.com/__down?bytes=50000000
+    c=$(curl -s -o /dev/null -m 25 -w '%{speed_download}' "$u")
+    p=$(curl -s -o /dev/null -m 25 -w '%{speed_download}' --proxy "socks5h://$PROXY" "$u")
+    awk -v c="$c" -v p="$p" 'BEGIN{printf "Cable: %.1f Mbit/s\nWi-Fi: %.1f Mbit/s\n", c*8/1e6, p*8/1e6}'
+    ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

@@ -1,0 +1,700 @@
+#!/usr/bin/python3 -I
+# Panel applet (tray icon, StatusNotifierItem) for LAN + Wi-Fi.
+# The icon shows which Wi-Fi is active: a phone = the phone hotspot (PHONE_WIFI), the Wi-Fi
+# fan = any other Wi-Fi, faded and crossed = no Wi-Fi. Blue dot = some apps use the Wi-Fi,
+# all blue = all apps use it, red dot = the cable is not connected. Hover for names.
+# Click it for:
+#   - LAN and Wi-Fi status
+#   - "All apps use the cable" / "All apps use the Wi-Fi"   (the keep-on-cable list never moves)
+#   - Apps on Wi-Fi: tick an app to send it over the Wi-Fi (remembered, also after restarts)
+#   - Wi-Fi network choice, speed test, Phone Internet window
+# Routing is done by /usr/local/sbin/app-route (one-time setup: sudo bash root/install.sh).
+# Only NEW connections change way, so running downloads are never cut.
+# Settings: ~/.config/phone-route/config (see config.example)
+import json, os, struct, subprocess, sys, threading, time
+import warnings
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+import cairo
+import gi
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio, GLib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+UID = os.getuid()
+CG = f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service"
+HELPER = "/usr/local/sbin/app-route"
+RUN = "/run/app-route"
+CONF_DIR = os.path.expanduser("~/.config/app-route")
+APPS_FILE = os.path.join(CONF_DIR, "wifi-apps.json")
+ROOT_INSTALL = os.path.join(os.path.dirname(HERE), "root", "install.sh")
+
+
+def load_config():
+    """KEY=value lines from ~/.config/phone-route/config (the same file the shell scripts read)."""
+    conf = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                        "phone-route", "config")
+    out = {}
+    try:
+        for line in open(conf):
+            k, _, v = line.split("#")[0].strip().partition("=")
+            if k.strip():
+                out[k.strip()] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    return out
+
+
+CONF = load_config()
+PHONE, HOME_WIFI = CONF.get("PHONE_WIFI", ""), CONF.get("HOME_WIFI", "")
+
+# Apps never offered in the list (system parts stay put). Add your own with SKIP_APPS in the config.
+SKIP = ("com.anthropic.Claude", "claude", "cosmic", "clipboard", "Sunshine", "SystemUpdater",
+        "xdg-", "dbus", "gnome-keyring", "flatpak-portal", "flatpak-session", "portal", "pipewire", "wireplumber",
+        "gvfs", "at-spi", "print-applet", "phone-", "ssh-agent", "gcr-",
+        "mpris", "dconf", "foot-server", "evolution", "tracker", "obex") + tuple(CONF.get("SKIP_APPS", "").split())
+
+NICE = {"chrome": "Google Chrome", "msedge": "Microsoft Edge", "code": "VS Code", "studio": "Android Studio",
+        "slack": "Slack", "firefox": "Firefox", "chromium": "Chromium", "brave": "Brave",
+        "studio": "Android Studio", "java": "Android Studio", "spotify": "Spotify",
+        "teams-for-linux": "Teams", "zoom": "Zoom", "discord": "Discord", "telegram-desktop": "Telegram",
+        "cosmic-term": "Terminal", "foot": "Terminal", "gnome-terminal-server": "Terminal"}
+
+
+def run(*args, timeout=30):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return 1, str(e)
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def notify(text):
+    subprocess.Popen(["notify-send", "-a", "Network", "-i", "network-wired-symbolic", "Network", text])
+
+
+# ---------------------------------------------------------------------------
+# What is running, and where (cgroups)
+# ---------------------------------------------------------------------------
+def procs(path):
+    """All pids in a cgroup and the cgroups below it."""
+    out = []
+    for dirpath, _, _ in os.walk(path):
+        out += [int(p) for p in read(os.path.join(dirpath, "cgroup.procs")).split() if p.isdigit()]
+    return out
+
+
+def leaf_groups(path):
+    out = []
+    for dirpath, _, _ in os.walk(path):
+        pids = [int(p) for p in read(os.path.join(dirpath, "cgroup.procs")).split() if p.isdigit()]
+        if pids:
+            out.append((dirpath, pids))
+    return out
+
+
+def main_exe(pids):
+    """Name of the app's main program: the lowest pid that is not a wrapper."""
+    for p in sorted(pids):
+        try:
+            exe = os.path.basename(os.readlink(f"/proc/{p}/exe"))
+        except OSError:
+            continue
+        if exe not in ("bwrap", "zypak-helper", "sh", "bash", "dash", "python3", "sleep"):
+            return exe.replace(" (deleted)", "")
+    return ""
+
+
+def app_key(exe):
+    for prefix in ("chrome", "msedge", "code", "slack", "firefox", "chromium", "brave", "studio",
+                   "java", "spotify", "discord", "teams", "zoom", "telegram"):
+        if exe.startswith(prefix):
+            return "studio" if prefix == "java" else prefix
+    return exe
+
+
+def running_apps():
+    """{key: {"label", "groups": [(path, pids)], "wifi": bool, "cable": bool}}
+    Only apps you started from the launcher or dock (app-*.scope / app-app-*.slice)."""
+    apps = {}
+    for top, on_wifi in ((f"{CG}/app.slice", False), (f"{CG}/phone.slice", True)):
+        try:
+            units = os.listdir(top)
+        except OSError:
+            continue
+        for unit in units:
+            path = os.path.join(top, unit)
+            if not os.path.isdir(path) or not unit.startswith("app-"):
+                continue
+            if not (unit.endswith(".scope") or unit.startswith("app-app")):
+                continue
+            if any(x in unit for x in SKIP):
+                continue
+            groups = leaf_groups(path)
+            if not groups:
+                continue
+            exe = main_exe([p for _, ps in groups for p in ps])
+            if unit.startswith("app-flatpak-"):          # Flatpak: name from the app id, e.g. com.slack.Slack
+                exe = unit[len("app-flatpak-"):].rsplit("-", 1)[0].split(".")[-1].lower()
+            if not exe or any(x in exe for x in ("claude", "cosmic", "crashpad")) and not exe.startswith(("chrome", "msedge")):
+                continue
+            key = app_key(exe)
+            e = apps.setdefault(key, {"label": NICE.get(key, key), "groups": [], "wifi": False, "cable": False})
+            e["groups"] += groups
+            e["wifi" if on_wifi else "cable"] = True
+    return apps
+
+
+# ---------------------------------------------------------------------------
+# Moving an app's processes into phone.slice (Wi-Fi) or back to app.slice
+# ---------------------------------------------------------------------------
+BUS = Gio.bus_get_sync(Gio.BusType.SESSION)
+
+
+def move_pids(pids, slice_name, key):
+    name = f"app-{key}-{'wifi' if slice_name == 'phone.slice' else 'cable'}-{pids[0]}-{int(time.time())}.scope"
+    props = [("Slice", GLib.Variant("s", slice_name)),
+             ("PIDs", GLib.Variant("au", pids)),
+             ("Description", GLib.Variant("s", f"{key} ({'Wi-Fi' if slice_name == 'phone.slice' else 'cable'})")),
+             ("CollectMode", GLib.Variant("s", "inactive-or-failed"))]
+    BUS.call_sync("org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                  "org.freedesktop.systemd1.Manager", "StartTransientUnit",
+                  GLib.Variant("(ssa(sv)a(sa(sv)))", (name, "fail", props, [])),
+                  None, Gio.DBusCallFlags.NONE, 10000, None)
+
+
+def move_app(app, to_wifi):
+    target = "phone.slice" if to_wifi else "app.slice"
+    for path, _ in app["groups"]:
+        in_phone = "/phone.slice/" in path
+        if in_phone == to_wifi:
+            continue
+        for attempt in range(3):
+            pids = [int(p) for p in read(os.path.join(path, "cgroup.procs")).split() if p.isdigit()]
+            if not pids:
+                break
+            try:
+                move_pids(pids, target, app["key"])
+                break
+            except GLib.Error as e:
+                if attempt == 2:
+                    raise
+                time.sleep(0.2)
+
+
+def load_sticky():
+    try:
+        with open(APPS_FILE) as f:
+            return set(json.load(f))
+    except (OSError, ValueError):
+        return set()
+
+
+def save_sticky(s):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    with open(APPS_FILE, "w") as f:
+        json.dump(sorted(s), f)
+
+
+# ---------------------------------------------------------------------------
+# Network status
+# ---------------------------------------------------------------------------
+def net_status():
+    st = {"lan": None, "lan_ip": "", "wifi": None, "wifi_ip": "", "signal": "", "band": "",
+          "main": "", "wifi_dev": "", "lan_dev": ""}
+    _, devs = run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev")
+    for line in devs.splitlines():
+        parts = line.split(":")
+        if len(parts) < 4:
+            continue
+        dev, typ, state, conn = parts[0], parts[1], parts[2], ":".join(parts[3:])
+        if typ == "ethernet" and not st["lan_dev"]:
+            st["lan_dev"] = dev
+            st["lan"] = conn if state == "connected" else None
+        if typ == "wifi" and not st["wifi_dev"]:
+            st["wifi_dev"] = dev
+            st["wifi"] = conn if state == "connected" else None
+    for k in ("lan", "wifi"):
+        dev = st[k + "_dev"]
+        if dev and st[k]:
+            _, a = run("ip", "-4", "-o", "addr", "show", "dev", dev)
+            st[k + "_ip"] = a.split()[3].split("/")[0] if a.split()[3:4] else ""
+    if st["wifi"]:
+        _, w = run("nmcli", "-t", "-f", "ACTIVE,SIGNAL,FREQ", "dev", "wifi", "list", "--rescan", "no")
+        for line in w.splitlines():
+            if line.startswith("yes:"):
+                _, sig, freq = line.split(":")[:3]
+                st["signal"] = sig
+                st["band"] = "5 GHz" if freq.startswith("5") else "2.4 GHz"
+    _, r = run("ip", "route", "show", "default")
+    if r:
+        f = r.splitlines()[0].split()
+        st["main"] = f[f.index("dev") + 1] if "dev" in f else ""
+    return st
+
+
+def helper_ready():
+    return os.path.exists(HELPER) and run("sudo", "-n", HELPER, "status", timeout=10)[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# Icon
+# ---------------------------------------------------------------------------
+def make_icon(h, lan_on, wifi_name, some_apps, all_apps):
+    """Square icon (the panel squashes wide ones), filling the whole square.
+    Phone hotspot -> a phone; other Wi-Fi -> the Wi-Fi fan; no Wi-Fi -> faded fan.
+    Blue dot = some apps use the Wi-Fi; drawn blue = all apps use the Wi-Fi.
+    Red dot bottom-left = the cable is NOT connected."""
+    white, dim, blue, red = (1, 1, 1, 1), (1, 1, 1, 0.35), (0.38, 0.68, 1, 1), (1, 0.33, 0.3, 1)
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, h, h)
+    c = cairo.Context(s)
+    c.scale(h / 24.0, h / 24.0)
+    col = blue if all_apps else (white if wifi_name else dim)
+    c.set_source_rgba(*col)
+    c.set_line_cap(cairo.LINE_CAP_ROUND)
+    if wifi_name and wifi_name == PHONE:
+        # smartphone with Wi-Fi waves on its screen
+        x, y, w, hh, r = 5, 0.8, 14, 22.4, 3
+        c.new_sub_path()
+        c.arc(x + w - r, y + r, r, -1.5708, 0); c.arc(x + w - r, y + hh - r, r, 0, 1.5708)
+        c.arc(x + r, y + hh - r, r, 1.5708, 3.1416); c.arc(x + r, y + r, r, 3.1416, 4.7124)
+        c.close_path(); c.fill()
+        c.set_operator(cairo.OPERATOR_CLEAR)
+        c.rectangle(7.2, 3.4, 9.6, 15.2); c.fill()          # screen
+        c.set_operator(cairo.OPERATOR_OVER)
+        c.set_source_rgba(*col)
+        c.set_line_width(1.9)
+        for rr in (3.0, 6.0):
+            c.arc(12, 15.5, rr, -2.36, -0.79); c.stroke()
+        c.arc(12, 15.5, 1.3, 0, 6.3); c.fill()
+        c.set_operator(cairo.OPERATOR_CLEAR)
+        c.arc(12, 20.6, 1.0, 0, 6.3); c.fill()             # home button
+        c.set_operator(cairo.OPERATOR_OVER)
+    else:
+        c.set_line_width(3.2)
+        for rr in (7.5, 14.5):
+            c.arc(12, 21, rr, -2.36, -0.79); c.stroke()
+        c.arc(12, 21, 2.6, 0, 6.3); c.fill()
+        if not wifi_name:
+            c.set_line_width(2.4); c.set_source_rgba(*white)
+            c.move_to(3, 3); c.line_to(21, 21); c.stroke()
+    if some_apps and not all_apps:
+        c.set_source_rgba(0, 0, 0, 0.6); c.arc(20, 4, 4.4, 0, 6.3); c.fill()
+        c.set_source_rgba(*blue); c.arc(20, 4, 3.4, 0, 6.3); c.fill()
+    if not lan_on:
+        c.set_source_rgba(0, 0, 0, 0.6); c.arc(4, 20, 4.4, 0, 6.3); c.fill()
+        c.set_source_rgba(*red); c.arc(4, 20, 3.4, 0, 6.3); c.fill()
+    s.flush()
+    stride = s.get_stride() // 4
+    px = struct.unpack(f"<{stride * h}I", bytes(s.get_data()))
+    if stride != h:
+        px = [v for row in range(h) for v in px[row * stride: row * stride + h]]
+    # cairo is native-endian ARGB32; StatusNotifierItem wants big-endian ARGB
+    return (h, h, struct.pack(f">{h * h}I", *px))
+
+
+# ---------------------------------------------------------------------------
+# StatusNotifierItem + DBusMenu (what the COSMIC panel's tray shows)
+# ---------------------------------------------------------------------------
+SNI_XML = """
+<node>
+ <interface name="org.kde.StatusNotifierItem">
+  <property name="Category" type="s" access="read"/>
+  <property name="Id" type="s" access="read"/>
+  <property name="Title" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="WindowId" type="i" access="read"/>
+  <property name="IconName" type="s" access="read"/>
+  <property name="IconPixmap" type="a(iiay)" access="read"/>
+  <property name="OverlayIconName" type="s" access="read"/>
+  <property name="AttentionIconName" type="s" access="read"/>
+  <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+  <property name="ItemIsMenu" type="b" access="read"/>
+  <property name="Menu" type="o" access="read"/>
+  <method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+  <method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+  <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+  <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
+  <signal name="NewIcon"/>
+  <signal name="NewToolTip"/>
+  <signal name="NewTitle"/>
+  <signal name="NewStatus"><arg name="status" type="s"/></signal>
+ </interface>
+</node>"""
+
+MENU_XML = """
+<node>
+ <interface name="com.canonical.dbusmenu">
+  <property name="Version" type="u" access="read"/>
+  <property name="TextDirection" type="s" access="read"/>
+  <property name="Status" type="s" access="read"/>
+  <property name="IconThemePath" type="as" access="read"/>
+  <method name="GetLayout">
+   <arg type="i" name="parentId" direction="in"/><arg type="i" name="recursionDepth" direction="in"/>
+   <arg type="as" name="propertyNames" direction="in"/>
+   <arg type="u" name="revision" direction="out"/><arg type="(ia{sv}av)" name="layout" direction="out"/>
+  </method>
+  <method name="GetGroupProperties">
+   <arg type="ai" name="ids" direction="in"/><arg type="as" name="propertyNames" direction="in"/>
+   <arg type="a(ia{sv})" name="properties" direction="out"/>
+  </method>
+  <method name="GetProperty">
+   <arg type="i" name="id" direction="in"/><arg type="s" name="name" direction="in"/>
+   <arg type="v" name="value" direction="out"/>
+  </method>
+  <method name="Event">
+   <arg type="i" name="id" direction="in"/><arg type="s" name="eventId" direction="in"/>
+   <arg type="v" name="data" direction="in"/><arg type="u" name="timestamp" direction="in"/>
+  </method>
+  <method name="EventGroup">
+   <arg type="a(isvu)" name="events" direction="in"/><arg type="ai" name="idErrors" direction="out"/>
+  </method>
+  <method name="AboutToShow">
+   <arg type="i" name="id" direction="in"/><arg type="b" name="needUpdate" direction="out"/>
+  </method>
+  <method name="AboutToShowGroup">
+   <arg type="ai" name="ids" direction="in"/>
+   <arg type="ai" name="updatesNeeded" direction="out"/><arg type="ai" name="idErrors" direction="out"/>
+  </method>
+  <signal name="ItemsPropertiesUpdated">
+   <arg type="a(ia{sv})" name="updatedProps"/><arg type="a(ias)" name="removedProps"/>
+  </signal>
+  <signal name="LayoutUpdated"><arg type="u" name="revision"/><arg type="i" name="parent"/></signal>
+  <signal name="ItemActivationRequested"><arg type="i" name="id"/><arg type="u" name="timestamp"/></signal>
+ </interface>
+</node>"""
+
+
+class Item:
+    def __init__(self, label="", action=None, enabled=True, toggle=None, state=False,
+                 separator=False, children=None, icon=None):
+        self.label, self.action, self.enabled = label, action, enabled
+        self.toggle, self.state, self.separator = toggle, state, separator
+        self.children = children or []
+        self.icon = icon
+        self.id = 0
+
+    def props(self):
+        p = {}
+        if self.separator:
+            p["type"] = GLib.Variant("s", "separator")
+            return p
+        p["label"] = GLib.Variant("s", self.label.replace("_", "__"))
+        p["enabled"] = GLib.Variant("b", self.enabled)
+        p["visible"] = GLib.Variant("b", True)
+        if self.toggle:
+            p["toggle-type"] = GLib.Variant("s", self.toggle)
+            p["toggle-state"] = GLib.Variant("i", 1 if self.state else 0)
+        if self.children:
+            p["children-display"] = GLib.Variant("s", "submenu")
+        if self.icon:
+            p["icon-name"] = GLib.Variant("s", self.icon)
+        return p
+
+    def sig(self):
+        return (self.label, self.enabled, self.toggle, self.state, self.separator,
+                tuple(c.sig() for c in self.children))
+
+
+class Applet:
+    def __init__(self):
+        self.bus = BUS
+        self.name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        self.revision = 1
+        self.root = Item(children=[Item("Loading…", enabled=False)])
+        self.items = {}
+        self.index_items()
+        self.icon = make_icon(24, True, "", False, False)
+        self.icons = [self.icon]
+        self.tooltip = "Network"
+        self.state = {}
+        self.busy = ""
+        self.sticky = load_sticky()
+        self.ready = False
+        self.last_reload_check = 0
+
+        sni = Gio.DBusNodeInfo.new_for_xml(SNI_XML).interfaces[0]
+        menu = Gio.DBusNodeInfo.new_for_xml(MENU_XML).interfaces[0]
+        self.bus.register_object("/StatusNotifierItem", sni, self.sni_call, self.sni_prop, None)
+        self.bus.register_object("/MenuBar", menu, self.menu_call, self.menu_prop, None)
+        Gio.bus_own_name_on_connection(self.bus, self.name, Gio.BusNameOwnerFlags.NONE, None, None)
+        Gio.bus_watch_name_on_connection(self.bus, "org.kde.StatusNotifierWatcher",
+                                         Gio.BusNameWatcherFlags.NONE, self.register, None)
+        self.refresh_async()
+        GLib.timeout_add_seconds(4, self.refresh_async)
+
+    # --- registration -------------------------------------------------------
+    def register(self, *_):
+        self.bus.call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                      "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem",
+                      GLib.Variant("(s)", (self.name,)), None, Gio.DBusCallFlags.NONE, -1, None, None)
+
+    # --- SNI ----------------------------------------------------------------
+    def sni_prop(self, conn, sender, path, iface, prop):
+        size, _, _ = self.icon
+        return {
+            "Category": GLib.Variant("s", "Hardware"),
+            "Id": GLib.Variant("s", "net-applet"),
+            "Title": GLib.Variant("s", "Network"),
+            "Status": GLib.Variant("s", "Active"),
+            "WindowId": GLib.Variant("i", 0),
+            "IconName": GLib.Variant("s", ""),
+            "IconPixmap": GLib.Variant("a(iiay)", self.icons),
+            "OverlayIconName": GLib.Variant("s", ""),
+            "AttentionIconName": GLib.Variant("s", ""),
+            "ToolTip": GLib.Variant("(sa(iiay)ss)", ("", [], "Network", self.tooltip)),
+            "ItemIsMenu": GLib.Variant("b", True),
+            "Menu": GLib.Variant("o", "/MenuBar"),
+        }.get(prop)
+
+    def sni_call(self, conn, sender, path, iface, method, params, inv):
+        inv.return_value(None)
+
+    # --- DBusMenu -----------------------------------------------------------
+    def index_items(self):
+        self.items = {0: self.root}
+        n = [0]
+
+        def walk(item):
+            for c in item.children:
+                n[0] += 1
+                c.id = n[0]
+                self.items[c.id] = c
+                walk(c)
+        walk(self.root)
+
+    def layout(self, item, depth):
+        kids = []
+        if depth != 0:
+            kids = [GLib.Variant("(ia{sv}av)", self.layout(c, depth - 1)) for c in item.children]
+        return (item.id, item.props(), kids)
+
+    def menu_prop(self, conn, sender, path, iface, prop):
+        return {"Version": GLib.Variant("u", 3), "TextDirection": GLib.Variant("s", "ltr"),
+                "Status": GLib.Variant("s", "normal"), "IconThemePath": GLib.Variant("as", [])}.get(prop)
+
+    def menu_call(self, conn, sender, path, iface, method, params, inv):
+        a = params.unpack()
+        if method == "GetLayout":
+            parent, depth, _ = a
+            item = self.items.get(parent, self.root)
+            inv.return_value(GLib.Variant("(u(ia{sv}av))", (self.revision, self.layout(item, depth))))
+        elif method == "GetGroupProperties":
+            ids, _ = a
+            out = [(i, self.items[i].props()) for i in (ids or list(self.items)) if i in self.items]
+            inv.return_value(GLib.Variant("(a(ia{sv}))", (out,)))
+        elif method == "GetProperty":
+            i, name = a
+            v = self.items[i].props().get(name, GLib.Variant("s", "")) if i in self.items else GLib.Variant("s", "")
+            inv.return_value(GLib.Variant("(v)", (v,)))
+        elif method == "Event":
+            i, ev, _, _ = a
+            inv.return_value(None)
+            if ev == "clicked":
+                self.clicked(i)
+        elif method == "EventGroup":
+            for i, ev, _, _ in a[0]:
+                if ev == "clicked":
+                    self.clicked(i)
+            inv.return_value(GLib.Variant("(ai)", ([],)))
+        elif method == "AboutToShow":
+            inv.return_value(GLib.Variant("(b)", (False,)))
+        elif method == "AboutToShowGroup":
+            inv.return_value(GLib.Variant("(aiai)", ([], [])))
+        else:
+            inv.return_value(None)
+
+    def clicked(self, i):
+        item = self.items.get(i)
+        if item and item.action and item.enabled:
+            GLib.idle_add(lambda: item.action() and False)
+
+    # --- state --------------------------------------------------------------
+    def refresh_async(self):
+        def work():
+            st = net_status()
+            apps = running_apps()
+            ready = helper_ready() if not self.ready else os.path.exists(HELPER)
+            return st, apps, ready
+        threading.Thread(target=lambda: GLib.idle_add(self.apply, *work()), daemon=True).start()
+        return True
+
+    def apply(self, st, apps, ready):
+        self.state, self.apps, self.ready = st, apps, ready
+        for k, a in apps.items():
+            a["key"] = k
+        self.all_on = read(f"{RUN}/all") == "on"
+        if ready:
+            self.keep_rule_current()
+            self.enforce_sticky()
+        self.rebuild()
+        return False
+
+    def keep_rule_current(self):
+        """Ask the helper to reload if phone.slice was recreated (e.g. after a re-login)."""
+        try:
+            ino = str(os.stat(f"{CG}/phone.slice").st_ino)
+        except OSError:
+            run("systemctl", "--user", "start", "phone-keep.service")
+            return
+        if read(f"{RUN}/cgid") != ino and time.time() - self.last_reload_check > 20:
+            self.last_reload_check = time.time()
+            run("sudo", "-n", HELPER, "reload", timeout=30)
+
+    def enforce_sticky(self):
+        """Apps ticked for Wi-Fi: move any new windows/processes of them too."""
+        for k, a in self.apps.items():
+            if k in self.sticky and a["cable"]:
+                try:
+                    move_app(a, True)
+                except GLib.Error:
+                    pass
+
+    # --- actions ------------------------------------------------------------
+    def in_bg(self, label, work, done_msg=None):
+        if self.busy:
+            return
+        self.busy = label
+        self.rebuild()
+
+        def go():
+            try:
+                msg = work()
+            except Exception as e:
+                msg = f"Failed: {e}"
+            GLib.idle_add(self.finish, msg or done_msg)
+        threading.Thread(target=go, daemon=True).start()
+
+    def finish(self, msg):
+        self.busy = ""
+        if msg:
+            notify(msg)
+        self.refresh_async()
+        return False
+
+    def set_all(self, on):
+        if not self.ready:
+            return self.need_setup()
+        if on == self.all_on:
+            return
+
+        def work():
+            code, out = run("sudo", "-n", HELPER, "all", "on" if on else "off")
+            if code:
+                return "Could not switch: " + out
+            if on and not self.state.get("wifi"):
+                return "All apps set to Wi-Fi, but the Wi-Fi is not connected, so they still use the cable."
+            return ("New connections of all apps now use the Wi-Fi (except the keep-on-cable list)."
+                    if on else "All apps use the cable again.")
+        self.in_bg("Switching…", work)
+
+    def toggle_app(self, key):
+        if not self.ready:
+            return self.need_setup()
+        a = self.apps.get(key)
+        if not a:
+            return
+        to_wifi = not (key in self.sticky)
+
+        def work():
+            if to_wifi:
+                self.sticky.add(key)
+            else:
+                self.sticky.discard(key)
+            save_sticky(self.sticky)
+            move_app(a, to_wifi)
+            return f"{a['label']}: new connections use the {'Wi-Fi' if to_wifi else 'cable'}."
+        self.in_bg("Moving…", work)
+
+    def use_network(self, name):
+        def work():
+            code, out = run("nmcli", "-w", "30", "con", "up", name, timeout=40)
+            return f"Wi-Fi connected to {name}." if code == 0 else f"Could not connect to {name}: {out.splitlines()[-1] if out else ''}"
+        self.in_bg(f"Connecting to {name}…", work)
+
+    def speed_test(self):
+        def work():
+            code, out = run(os.path.join(HERE, "phone-net"), "speed", timeout=120)
+            return "Speed: " + out.replace("\n", ",  ")
+        self.in_bg("Testing speed…", work)
+
+    def open_window(self):
+        subprocess.Popen([os.path.join(HERE, "phone-net-app")], start_new_session=True)
+
+    def need_setup(self):
+        notify(f"One-time setup needed. In a terminal run:\nsudo bash {ROOT_INSTALL}")
+
+    # --- menu ---------------------------------------------------------------
+    def rebuild(self):
+        st = self.state
+        lan, wifi = st.get("lan"), st.get("wifi")
+        lan_line = (f"LAN: connected · {st.get('lan_ip')}" if lan else "LAN: not connected")
+        wifi_line = (f"Wi-Fi: {wifi} · {st.get('signal')}% · {st.get('band')}" if wifi else "Wi-Fi: not connected")
+        some = any(a["wifi"] for a in getattr(self, "apps", {}).values())
+        all_on = getattr(self, "all_on", False)
+
+        items = [Item(lan_line, enabled=False, icon="network-wired-symbolic"),
+                 Item(wifi_line, enabled=False, icon="network-wireless-symbolic")]
+        if self.busy:
+            items.append(Item(self.busy, enabled=False))
+        items.append(Item(separator=True))
+        if not self.ready:
+            items.append(Item("Set up app routing (one time)…", self.need_setup))
+        else:
+            items.append(Item("All apps use the cable (ticked apps use Wi-Fi)", lambda: self.set_all(False),
+                              toggle="radio", state=not all_on))
+            items.append(Item("All apps use the Wi-Fi (except keep-on-cable list)", lambda: self.set_all(True),
+                              toggle="radio", state=all_on))
+            items.append(Item(separator=True))
+            app_items = []
+            for k, a in sorted(getattr(self, "apps", {}).items(), key=lambda kv: kv[1]["label"].lower()):
+                ticked = k in self.sticky or (a["wifi"] and not a["cable"])
+                app_items.append(Item(a["label"], (lambda k=k: self.toggle_app(k)),
+                                      toggle="checkmark", state=ticked))
+            if not app_items:
+                app_items = [Item("No apps running", enabled=False)]
+            items.append(Item("Apps on Wi-Fi", children=app_items))
+        nets = [Item(n, (lambda n=n: self.use_network(n)), toggle="radio", state=(wifi == n))
+                for n in (PHONE, HOME_WIFI) if n]
+        if nets:
+            items.append(Item("Wi-Fi network", children=nets))
+        items.append(Item(separator=True))
+        items.append(Item("Speed test (cable vs Wi-Fi)", self.speed_test))
+        items.append(Item("Phone Internet window…", self.open_window))
+
+        root = Item(children=items)
+        if root.sig() != self.root.sig():
+            self.root = root
+            self.index_items()
+            self.revision += 1
+            self.bus.emit_signal(None, "/MenuBar", "com.canonical.dbusmenu", "LayoutUpdated",
+                                 GLib.Variant("(ui)", (self.revision, 0)))
+
+        icon_key = (bool(lan), wifi or "", some or bool(self.sticky & set(getattr(self, "apps", {}))), all_on)
+        if icon_key != getattr(self, "icon_key", None):
+            self.icon_key = icon_key
+            self.icons = [make_icon(s, *icon_key) for s in (24, 32, 48, 64)]
+            self.icon = self.icons[0]
+            self.bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewIcon", None)
+        wifi_apps = [a["label"] for k, a in getattr(self, "apps", {}).items() if a["wifi"]]
+        tip = f"{lan_line}\n{wifi_line}\n" + ("All apps on Wi-Fi" if all_on else
+                                             ("On Wi-Fi: " + ", ".join(wifi_apps) if wifi_apps else "All apps on the cable"))
+        if tip != self.tooltip:
+            self.tooltip = tip
+            self.bus.emit_signal(None, "/StatusNotifierItem", "org.kde.StatusNotifierItem", "NewToolTip", None)
+
+
+if __name__ == "__main__":
+    if "--list" in sys.argv:          # debugging: show what the applet sees
+        for k, a in running_apps().items():
+            print(f"{a['label']:<18} key={k:<10} wifi={a['wifi']} cable={a['cable']} groups={len(a['groups'])}")
+        sys.exit()
+    Applet()
+    GLib.MainLoop().run()

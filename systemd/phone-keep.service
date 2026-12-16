@@ -1,0 +1,10 @@
+[Unit]
+Description=Keeps phone.slice alive so app-route's rule stays valid
+
+[Service]
+Slice=phone.slice
+ExecStart=/usr/bin/sleep infinity
+Restart=always
+
+[Install]
+WantedBy=default.target

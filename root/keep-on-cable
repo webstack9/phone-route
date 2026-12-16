@@ -1,0 +1,13 @@
+# Addresses that always stay on the cable, even for apps on the Wi-Fi and in
+# "all apps use the Wi-Fi" mode. One per line: an IPv4 or IPv6 address or range
+# (CIDR), or a host name (looked up when the rules load). # starts a comment.
+# After editing:  sudo app-route reload
+#
+# Claude / Anthropic, so Claude Code and the Claude app never change network:
+160.79.104.0/23
+2607:6bc0::/48
+api.anthropic.com
+claude.ai
+claude.com
+platform.claude.com
+console.anthropic.com

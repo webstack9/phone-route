@@ -1,0 +1,144 @@
+#!/usr/bin/python3 -I
+# Small local proxy (SOCKS5 and HTTP on the same port) that sends everything out
+# through ONE network device, normally the Wi-Fi. The rest of the computer keeps
+# using the cable, so other running apps are not disturbed.
+#   phone-proxy [device] [port]   default: the Wi-Fi device, PROXY_PORT from the config or 1080
+# Runs as the user service phone-proxy.service; listens on 127.0.0.1 only.
+# Uses SO_BINDTODEVICE, which needs no root on Linux 5.7 and newer.
+import asyncio, os, socket, subprocess, sys
+
+
+def conf_port():
+    conf = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                        "phone-route", "config")
+    try:
+        for line in open(conf):
+            k, _, v = line.split("#")[0].strip().partition("=")
+            if k.strip() == "PROXY_PORT" and v.strip().strip("\"'").isdigit():
+                return int(v.strip().strip("\"'"))
+    except OSError:
+        pass
+    return 1080
+
+
+def wifi_device():
+    out = subprocess.run(["nmcli", "-t", "-f", "DEVICE,TYPE", "dev"],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        dev, _, typ = line.partition(":")
+        if typ == "wifi":
+            return dev
+    sys.exit("no Wi-Fi device found")
+
+
+DEVICE = sys.argv[1] if len(sys.argv) > 1 else wifi_device()
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else conf_port()
+
+
+async def open_out(host, port):
+    """Connect to host:port through DEVICE only. IPv4 first."""
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    infos.sort(key=lambda i: i[0] != socket.AF_INET)
+    last = None
+    for family, typ, proto, _, addr in infos:
+        s = socket.socket(family, typ, proto)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, DEVICE.encode())
+            s.setblocking(False)
+            await asyncio.wait_for(loop.sock_connect(s, addr), 15)
+            return await asyncio.open_connection(sock=s)
+        except Exception as e:
+            last = e
+            s.close()
+    raise last or OSError("no address")
+
+
+async def pipe(r, w):
+    try:
+        while data := await r.read(65536):
+            w.write(data)
+            await w.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            w.close()
+        except Exception:
+            pass
+
+
+async def relay(cr, cw, sr, sw):
+    await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
+
+
+async def socks5(cr, cw):
+    n = (await cr.readexactly(1))[0]           # the 0x05 was already read
+    await cr.readexactly(n)
+    cw.write(b"\x05\x00")                        # no password
+    ver, cmd, _, atyp = await cr.readexactly(4)
+    if atyp == 1:
+        host = socket.inet_ntoa(await cr.readexactly(4))
+    elif atyp == 3:
+        host = (await cr.readexactly((await cr.readexactly(1))[0])).decode()
+    elif atyp == 4:
+        host = socket.inet_ntop(socket.AF_INET6, await cr.readexactly(16))
+    else:
+        return cw.close()
+    port = int.from_bytes(await cr.readexactly(2), "big")
+    if cmd != 1:                                 # CONNECT only
+        cw.write(b"\x05\x07\x00\x01" + bytes(6))
+        return cw.close()
+    try:
+        sr, sw = await open_out(host, port)
+    except Exception:
+        cw.write(b"\x05\x04\x00\x01" + bytes(6))
+        return cw.close()
+    cw.write(b"\x05\x00\x00\x01" + bytes(6))
+    await relay(cr, cw, sr, sw)
+
+
+async def http(first, cr, cw):
+    head = first + await cr.readuntil(b"\r\n\r\n")
+    line, _, rest = head.partition(b"\r\n")
+    method, target, version = line.decode().split(" ", 2)
+    if method == "CONNECT":                      # https
+        host, _, port = target.rpartition(":")
+        try:
+            sr, sw = await open_out(host.strip("[]"), int(port))
+        except Exception:
+            cw.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            return cw.close()
+        cw.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        return await relay(cr, cw, sr, sw)
+    # plain http://host[:port]/path
+    url = target.split("://", 1)[-1]
+    hostport, _, path = url.partition("/")
+    host, _, port = hostport.partition(":")
+    try:
+        sr, sw = await open_out(host, int(port or 80))
+    except Exception:
+        cw.write(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+        return cw.close()
+    sw.write(f"{method} /{path} {version}\r\n".encode() + rest)
+    await relay(cr, cw, sr, sw)
+
+
+async def client(cr, cw):
+    try:
+        first = await cr.readexactly(1)
+        if first == b"\x05":
+            await socks5(cr, cw)
+        else:
+            await http(first, cr, cw)
+    except Exception:
+        cw.close()
+
+
+async def main():
+    srv = await asyncio.start_server(client, "127.0.0.1", PORT)
+    print(f"phone-proxy: 127.0.0.1:{PORT} -> {DEVICE}", flush=True)
+    async with srv:
+        await srv.serve_forever()
+
+asyncio.run(main())

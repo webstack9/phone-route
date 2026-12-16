@@ -1,0 +1,192 @@
+#!/usr/bin/python3 -I
+# "Phone Internet" window: buttons for phone-net.
+# Turn phone internet on/off (the Wi-Fi joins the phone hotspot, or goes back),
+# open the phone Chrome, download a file through the phone, and compare speeds.
+# The cable stays the main route the whole time, so nothing running is disturbed.
+# Settings: ~/.config/phone-route/config (see config.example)
+import os, subprocess, threading
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Pango
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+PHONE_NET = os.path.join(HERE, "phone-net")
+
+
+def load_config():
+    conf = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                        "phone-route", "config")
+    out = {}
+    try:
+        for line in open(conf):
+            k, _, v = line.split("#")[0].strip().partition("=")
+            if k.strip():
+                out[k.strip()] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    return out
+
+
+CONF = load_config()
+PHONE, HOME_WIFI = CONF.get("PHONE_WIFI", ""), CONF.get("HOME_WIFI", "")
+PROXY = "socks5h://127.0.0.1:%s" % CONF.get("PROXY_PORT", "1080")
+
+
+def sh(*args, timeout=90):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:
+        return 1, str(e)
+
+
+def in_background(work, done):
+    """Run work() in a thread, then done(result) on the UI thread."""
+    threading.Thread(target=lambda: GLib.idle_add(done, work()), daemon=True).start()
+
+
+class App(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Phone Internet")
+        self.set_default_size(440, -1)
+        self.set_border_width(16)
+        self.busy = False
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.add(box)
+
+        # Status
+        self.big = Gtk.Label(xalign=0)
+        self.big.set_markup("<big><b>…</b></big>")
+        box.pack_start(self.big, False, False, 0)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=4)
+        self.rows = {}
+        for i, name in enumerate(["Wi-Fi", "Phone apps", "Everything else"]):
+            k = Gtk.Label(label=name, xalign=0)
+            k.get_style_context().add_class("dim-label")
+            v = Gtk.Label(xalign=0, selectable=True)
+            v.set_ellipsize(Pango.EllipsizeMode.END)
+            grid.attach(k, 0, i, 1, 1)
+            grid.attach(v, 1, i, 1, 1)
+            self.rows[name] = v
+        box.pack_start(grid, False, False, 0)
+
+        # Switch
+        self.switch_btn = Gtk.Button()
+        self.switch_btn.connect("clicked", self.on_switch)
+        box.pack_start(self.switch_btn, False, False, 0)
+
+        box.pack_start(Gtk.Separator(), False, False, 0)
+
+        # Chrome and speed
+        row = Gtk.Box(spacing=8)
+        b = Gtk.Button(label="Open phone Chrome")
+        b.connect("clicked", self.on_chrome)
+        row.pack_start(b, True, True, 0)
+        self.speed_btn = Gtk.Button(label="Speed test")
+        self.speed_btn.connect("clicked", self.on_speed)
+        row.pack_start(self.speed_btn, True, True, 0)
+        box.pack_start(row, False, False, 0)
+
+        # Download
+        dl = Gtk.Box(spacing=8)
+        self.url = Gtk.Entry(placeholder_text="Paste a download link")
+        self.url.connect("activate", self.on_download)
+        dl.pack_start(self.url, True, True, 0)
+        self.dl_btn = Gtk.Button(label="Download")
+        self.dl_btn.connect("clicked", self.on_download)
+        dl.pack_start(self.dl_btn, False, False, 0)
+        box.pack_start(dl, False, False, 0)
+
+        self.progress = Gtk.ProgressBar(show_text=False, no_show_all=True)
+        box.pack_start(self.progress, False, False, 0)
+        self.message = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        box.pack_start(self.message, False, False, 0)
+
+        self.connect("destroy", Gtk.main_quit)
+        self.refresh()
+        GLib.timeout_add_seconds(3, self.refresh)
+
+    # --- status -------------------------------------------------------------
+    def refresh(self):
+        in_background(lambda: sh(PHONE_NET, "status", timeout=10)[1], self.show_status)
+        return True
+
+    def show_status(self, text):
+        info = {}
+        for line in text.splitlines():
+            k, _, v = line.partition(":")
+            info[k.strip()] = v.strip()
+        wifi = info.get("Wi-Fi", "?")
+        proxy_on = info.get("Proxy", "").startswith("active")
+        main = info.get("Main route", "").split()[0] if info.get("Main route") else "?"
+        on_phone = bool(PHONE) and wifi == PHONE
+        self.big.set_markup("<big><b>%s</b></big>" % (
+            "📱 Phone internet is ON" if on_phone else "🔌 Phone internet is OFF"))
+        self.rows["Wi-Fi"].set_text(wifi or "not connected")
+        self.rows["Phone apps"].set_text(
+            ("via %s" % wifi if proxy_on else "proxy not running") + ("" if on_phone else " (not the phone)"))
+        wired = main not in ("", "?") and not os.path.exists("/sys/class/net/%s/wireless" % main)
+        self.rows["Everything else"].set_text(
+            "cable (%s)  ✓" % main if wired else "%s  ⚠ not the cable" % main)
+        if not self.busy:
+            self.switch_btn.set_label("Phone internet: ON" if on_phone else "Phone internet: OFF")
+            self.switch_btn.set_tooltip_text(
+                ("Click to leave %s" % PHONE + (" and go back to %s" % HOME_WIFI if HOME_WIFI else ""))
+                if on_phone else
+                ("Click to join the phone hotspot %s" % PHONE if PHONE else "Set PHONE_WIFI in the config first"))
+        self.on_phone = on_phone
+        return False
+
+    # --- actions ------------------------------------------------------------
+    def start_busy(self, text):
+        self.busy = True
+        self.message.set_text(text)
+        self.progress.show()
+        self.pulse = GLib.timeout_add(120, lambda: self.progress.pulse() or True)
+
+    def stop_busy(self, text):
+        self.busy = False
+        GLib.source_remove(self.pulse)
+        self.progress.hide()
+        self.message.set_text(text)
+        self.refresh()
+
+    def on_switch(self, _):
+        if self.busy:
+            return
+        cmd = "off" if getattr(self, "on_phone", False) else "on"
+        self.start_busy("Connecting to %s…" % (PHONE if cmd == "on" else (HOME_WIFI or "no Wi-Fi")))
+        in_background(lambda: sh(PHONE_NET, cmd, timeout=60),
+                      lambda r: self.stop_busy("Done." if r[0] == 0 else r[1].splitlines()[-1]))
+
+    def on_chrome(self, _):
+        sh(PHONE_NET, "chrome", timeout=10)
+        self.message.set_text("Phone Chrome opened (separate window).")
+
+    def on_speed(self, _):
+        if self.busy:
+            return
+        self.start_busy("Testing speed (about 30–60 seconds)…")
+        in_background(lambda: sh(PHONE_NET, "speed", timeout=120)[1], self.stop_busy)
+
+    def on_download(self, _):
+        url = self.url.get_text().strip()
+        if self.busy or not url:
+            return
+        if not url.startswith(("http://", "https://")):
+            self.message.set_text("That doesn't look like a link (should start with http).")
+            return
+        self.start_busy("Downloading through the phone…")
+        dest = os.path.expanduser("~/Downloads")
+
+        def work():
+            code, out = sh("curl", "-sSL", "--proxy", PROXY, "-O", "-J",
+                           "--output-dir", dest, "-w", "%{filename_effective}\n", url, timeout=3600)
+            return "Saved: " + out.splitlines()[-1] if code == 0 else "Download failed: " + out
+        in_background(work, lambda t: (self.url.set_text("") if t.startswith("Saved") else None,
+                                       self.stop_busy(t)))
+
+
+App().show_all()
+Gtk.main()

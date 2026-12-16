@@ -1,0 +1,21 @@
+# phone-route settings. install.sh copies this to ~/.config/phone-route/config.
+# Wi-Fi names are NetworkManager connection names (see: nmcli connection show).
+# Use quotes if a name has spaces: PHONE_WIFI="My Phone"
+
+# The phone hotspot. "Phone internet: ON" joins it.
+PHONE_WIFI=MyPhone
+
+# Optional: the Wi-Fi to go back to when phone internet is turned off.
+# Leave empty to just disconnect the Wi-Fi.
+HOME_WIFI=
+
+# Port of the local proxy (SOCKS5 and HTTP) on 127.0.0.1.
+PROXY_PORT=1080
+
+# Optional: more words that hide apps from the applet's "Apps on Wi-Fi" list
+# (matched against the systemd unit name, e.g. app-firefox-1234.scope).
+# Several words need quotes: SKIP_APPS="matrix monitor"
+SKIP_APPS=
+
+# Optional: browser for "phone-net chrome" (default: google-chrome, then chromium).
+CHROME=
